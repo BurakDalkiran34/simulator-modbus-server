@@ -448,13 +448,74 @@ function updateDiscreteInputs() {
     // 201-300: sabit 1, değişmez (client yazsa bile otomatik güncelleme yapmıyoruz)
 }
 
-// Modbus TCP Server event handlers
+// SlaveId 2-10 için dönen register değerlerine offset ekle (örn: değer 100, slaveId 3 => 103)
+const SLAVE_ID_OFFSET_MIN = 2;
+const SLAVE_ID_OFFSET_MAX = 10;
+
+function getSlaveIdOffset(unitId) {
+    if (unitId >= SLAVE_ID_OFFSET_MIN && unitId <= SLAVE_ID_OFFSET_MAX) {
+        return unitId;
+    }
+    return 0;
+}
+
+// Gelen request'leri console'a yazdır
+const FC_NAMES = {
+    1: "Read Coils",
+    2: "Read Discrete Inputs",
+    3: "Read Holding Registers",
+    4: "Read Input Registers",
+    5: "Write Single Coil",
+    6: "Write Single Register",
+    15: "Write Multiple Coils",
+    16: "Write Multiple Registers"
+};
+
+function logRequest(request) {
+    if (!request || !request.body) return;
+    const fc = request.body.fc;
+    const fcName = FC_NAMES[fc] || `FC${fc}`;
+    const unitId = request.unitId;
+    const id = request.id != null ? request.id : "-";
+    let detail = "";
+    if (request.body.start != null && request.body.count != null) {
+        detail = `start=${request.body.start} count=${request.body.count}`;
+    } else if (request.body.address != null && request.body.quantity != null) {
+        detail = `address=${request.body.address} quantity=${request.body.quantity}`;
+    } else if (request.body.address != null && request.body.value != null) {
+        detail = `address=${request.body.address} value=${request.body.value}`;
+    }
+    console.log(`[Request] id=${id} unitId=${unitId} fc=${fc} (${fcName}) ${detail}`);
+}
+
+// preRead: slaveId 2-10 ise geçici buffer ile her register değerine slaveId ekle
+modbusServer.on("preReadHoldingRegisters", function(request, cb) {
+    logRequest(request);
+    const unitId = request.unitId;
+    const offset = getSlaveIdOffset(unitId);
+    if (offset === 0) return;
+    const start = request.body.start;
+    const count = request.body.count;
+    const tempBuffer = Buffer.from(holdingBuffer);
+    for (let i = 0; i < count; i++) {
+        const byteOffset = (start + i) * 2;
+        const v = tempBuffer.readUInt16BE(byteOffset);
+        tempBuffer.writeUInt16BE(Math.max(0, Math.min(0xFFFF, v + offset)), byteOffset);
+    }
+    modbusServer.holding = tempBuffer;
+});
+
+modbusServer.on("postReadHoldingRegisters", function(request, cb) {
+    modbusServer.holding = holdingBuffer;
+});
+
 modbusServer.on("readHoldingRegisters", function(addr, length, unitID) {
     console.log(`Holding Register okuma: Address=${addr}, Length=${length}, UnitID=${unitID}`);
 });
 
 // Write event'leri için doğru parametreleri kullan (request, cb)
 modbusServer.on("preWriteSingleRegister", function(request, cb) {
+    logRequest(request);
     if (request && request.body) {
         const addr = request.body.address;
         const value = request.body.value;
@@ -498,6 +559,7 @@ modbusServer.on("postWriteSingleRegister", function(request, cb) {
 });
 
 modbusServer.on("preWriteMultipleRegisters", function(request, cb) {
+    logRequest(request);
     if (request && request.body) {
         const addr = request.body.address;
         const quantity = request.body.quantity;
@@ -528,8 +590,33 @@ modbusServer.on("postWriteMultipleRegisters", function(request, cb) {
     }
 });
 
+// Input Register: slaveId 2-10 ise değerlere offset ekle
+modbusServer.on("preReadInputRegisters", function(request, cb) {
+    logRequest(request);
+    const unitId = request.unitId;
+    const offset = getSlaveIdOffset(unitId);
+    if (offset === 0) return;
+    const start = request.body.start;
+    const count = request.body.count;
+    const tempBuffer = Buffer.from(inputBuffer);
+    for (let i = 0; i < count; i++) {
+        const byteOffset = (start + i) * 2;
+        const v = tempBuffer.readUInt16BE(byteOffset);
+        tempBuffer.writeUInt16BE(Math.max(0, Math.min(0xFFFF, v + offset)), byteOffset);
+    }
+    modbusServer.input = tempBuffer;
+});
+
+modbusServer.on("postReadInputRegisters", function(request, cb) {
+    modbusServer.input = inputBuffer;
+});
+
 modbusServer.on("readInputRegisters", function(addr, length, unitID) {
     console.log(`Input Register okuma: Address=${addr}, Length=${length}, UnitID=${unitID}`);
+});
+
+modbusServer.on("preReadCoils", function(request, cb) {
+    logRequest(request);
 });
 
 modbusServer.on("readCoils", function(addr, length, unitID) {
@@ -537,6 +624,7 @@ modbusServer.on("readCoils", function(addr, length, unitID) {
 });
 
 modbusServer.on("preWriteSingleCoil", function(request, cb) {
+    logRequest(request);
     if (request && request.body) {
         const addr = request.body.address;
         const value = request.body.value;
@@ -590,6 +678,7 @@ modbusServer.on("postWriteSingleCoil", function(request, cb) {
 });
 
 modbusServer.on("preWriteMultipleCoils", function(request, cb) {
+    logRequest(request);
     if (request && request.body) {
         const addr = request.body.address;
         const quantity = request.body.quantity;
@@ -620,6 +709,10 @@ modbusServer.on("postWriteMultipleCoils", function(request, cb) {
         }
         console.log(`[POST] ${quantity} coil client tarafından yazıldı olarak işaretlendi`);
     }
+});
+
+modbusServer.on("preReadDiscreteInputs", function(request, cb) {
+    logRequest(request);
 });
 
 modbusServer.on("readDiscreteInputs", function(addr, length, unitID) {
@@ -670,7 +763,8 @@ const updateInterval = setInterval(function() {
 // TCP Server'ı başlat
 tcpServer.listen(PORT, "0.0.0.0", function() {
     console.log("\n✅ Modbus TCP Server hazır ve dinliyor...");
-    console.log(`📡 Bağlantı için: tcp://0.0.0.0:${PORT} (Slave ID: ${SLAVE_ID})`);
+    console.log(`📡 Bağlantı için: tcp://0.0.0.0:${PORT}`);
+    console.log(`📌 Slave ID 1-10 desteklenir. Slave ID 2,3..10 için Holding/Input register değerleri (değer + slaveId) döner (örn: 100 + 3 = 103)`);
     console.log(`📋 Desteklenen Function Codes:`);
     console.log(`   - FC 01: Read Coils`);
     console.log(`   - FC 02: Read Discrete Inputs`);
