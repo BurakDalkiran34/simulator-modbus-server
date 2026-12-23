@@ -486,6 +486,10 @@ function logRequest(request) {
         detail = `address=${request.body.address} value=${request.body.value}`;
     }
     console.log(`[Request] id=${id} unitId=${unitId} fc=${fc} (${fcName}) ${detail}`);
+    // SlaveId 2 ise cevap dönmeden önce 1 saniye bekle
+    if (unitId === 2 && currentSocket) {
+        currentSocket._delayNextResponse = true;
+    }
 }
 
 // preRead: slaveId 2-10 ise geçici buffer ile her register değerine slaveId ekle
@@ -721,15 +725,48 @@ modbusServer.on("readDiscreteInputs", function(addr, length, unitID) {
 
 // TCP Server bağlantı eventleri
 let activeConnections = 0;
+// SlaveId 2 için cevap gecikmesi: hangi socket'in bir sonraki write'ı gecikecek
+let currentSocket = null;
+// Açık socket bağlantılarını takip et (shutdown için)
+const activeSockets = new Set();
+let isShuttingDown = false;
 
 tcpServer.on("connection", function(socket) {
+    // Eğer shutdown başladıysa yeni bağlantıları reddet
+    if (isShuttingDown) {
+        socket.destroy();
+        return;
+    }
+    
     activeConnections++;
+    activeSockets.add(socket);
     console.log(`\n🔌 Yeni Modbus TCP bağlantısı oluşturuldu!`);
     console.log(`   📍 IP: ${socket.remoteAddress}:${socket.remotePort}`);
     console.log(`   📊 Aktif bağlantı sayısı: ${activeConnections}\n`);
     
+    // Hangi socket'in request işlediğini bilmek için (SlaveId 2 gecikmesi için)
+    socket.prependListener("data", function() {
+        currentSocket = socket;
+    });
+    
+    // SlaveId 2 ise cevap dönmeden önce 1 saniye bekle
+    const originalWrite = socket.write.bind(socket);
+    socket.write = function(chunk, encoding, callback) {
+        if (socket._delayNextResponse) {
+            socket._delayNextResponse = false;
+            const args = arguments;
+            console.log(`[Delay] SlaveId 2 için cevap 1 saniye geciktiriliyor...`);
+            setTimeout(function() {
+                originalWrite.apply(socket, args);
+            }, 3000);
+            return true;
+        }
+        return originalWrite.apply(socket, arguments);
+    };
+    
     socket.on("close", function() {
         activeConnections--;
+        activeSockets.delete(socket);
         console.log(`\n🔌 Modbus TCP bağlantısı kapatıldı!`);
         console.log(`   📍 IP: ${socket.remoteAddress}:${socket.remotePort}`);
         console.log(`   📊 Aktif bağlantı sayısı: ${activeConnections}\n`);
@@ -737,6 +774,7 @@ tcpServer.on("connection", function(socket) {
     
     socket.on("error", function(err) {
         console.error(`❌ Socket hatası (${socket.remoteAddress}:${socket.remotePort}):`, err);
+        activeSockets.delete(socket);
     });
 });
 
@@ -777,12 +815,48 @@ tcpServer.listen(PORT, "0.0.0.0", function() {
     console.log(`\n🔄 Tüm değerler her saniye otomatik olarak güncelleniyor...\n`);
 });
 
-// Graceful shutdown
-process.on("SIGINT", function() {
-    console.log("\n\nModbus TCP Server kapatılıyor...");
+// Graceful shutdown fonksiyonu
+function shutdownServer(signal) {
+    if (isShuttingDown) {
+        console.log("\n⚠️  Zorla kapatılıyor...");
+        process.exit(1);
+        return;
+    }
+    
+    isShuttingDown = true;
+    console.log(`\n\n🛑 Modbus TCP Server kapatılıyor... (Signal: ${signal})`);
+    console.log(`   📊 Kapatılacak aktif bağlantı sayısı: ${activeConnections}`);
+    
+    // Güncelleme interval'ini durdur
     clearInterval(updateInterval);
+    
+    // Tüm açık socket bağlantılarını kapat
+    activeSockets.forEach(function(socket) {
+        try {
+            socket.destroy();
+        } catch (err) {
+            // Socket zaten kapatılmış olabilir
+        }
+    });
+    
+    // Server'ı kapat (yeni bağlantıları reddet)
     tcpServer.close(function() {
-        console.log("Server kapatıldı.");
+        console.log("✅ Server kapatıldı.");
         process.exit(0);
     });
+    
+    // Eğer 5 saniye içinde kapanmazsa zorla kapat
+    setTimeout(function() {
+        console.log("⚠️  Server zaman aşımına uğradı, zorla kapatılıyor...");
+        process.exit(1);
+    }, 5000);
+}
+
+// Graceful shutdown handlers
+process.on("SIGINT", function() {
+    shutdownServer("SIGINT");
+});
+
+process.on("SIGTERM", function() {
+    shutdownServer("SIGTERM");
 });
